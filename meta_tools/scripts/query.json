@@ -42,6 +42,10 @@
             "chip": "AmebaG2",
             "path": "zephyr/boards/realtek/rtl8721f_evb"
         },
+        "rtl8720f_evb": {
+            "chip": "RTL8720F",
+            "path": "zephyr/boards/realtek/rtl8720f_evb"
+        },
         "rtl872xda_evb": {
             "chip": "AmebaDplus",
             "path": "zephyr/boards/realtek/rtl872xda_evb"
@@ -62,6 +66,9 @@
     "chips": {
         "AmebaG2": {
             "core": "Cortex-M33"
+        },
+        "RTL8720F": {
+            "core": "Cortex-M55"
         },
         "AmebaDplus": {
             "core": "Cortex-M33"
