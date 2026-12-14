@@ -34,7 +34,7 @@
 		{
 			"name": "sync-hal",
 			"script": "scripts/sync_hal.py",
-			"help": "(maintainers) sync HAL sources and blobs from a local Ameba SDK"
+			"help": "sync HAL sources and blobs from a local Ameba SDK"
 		},
 		{
 			"name": "twister",

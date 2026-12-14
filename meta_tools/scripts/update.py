@@ -59,6 +59,41 @@ def update_git_hooks():
             print("Error: Repo '" + repo + "' damaged, no .git directory found")
             sys.exit(2)
 
+def link_claude_md():
+    """Link the shared CLAUDE.md into the workspace root.
+
+    The root is not a git repository, so the file lives in meta_tools and the
+    root only holds a symlink. An existing root file or a symlink to elsewhere
+    is never overwritten or removed, it is reported as an error. Nothing is
+    done when the shared file is not shipped, as in the public release.
+
+    Returns (error, commands) for the caller to print last, or None.
+    """
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
+    source = os.path.join('tools', 'meta_tools', 'claude', 'CLAUDE.md')
+    link = os.path.join(root, 'CLAUDE.md')
+    if not os.path.isfile(os.path.join(root, source)):
+        return None
+
+    if os.name == 'nt':
+        commands = ['del CLAUDE.md', 'mklink CLAUDE.md ' + source.replace('/', '\\')]
+    else:
+        commands = ['rm CLAUDE.md', 'ln -s ' + source + ' CLAUDE.md']
+
+    if os.path.islink(link) and os.path.realpath(link) == os.path.realpath(os.path.join(root, source)):
+        return None
+    if os.path.lexists(link):
+        return ("CLAUDE.md is not the shared one (back up what you need first)", commands)
+    try:
+        os.symlink(source, link)
+    except OSError as e:
+        error = "Fail to link CLAUDE.md: " + str(e)
+        if os.name == 'nt':
+            error += " (symlinks need Developer Mode or an administrator shell)"
+        return (error, commands[1:])
+    print("Link CLAUDE.md -> " + source)
+    return None
+
 def main(argc, argv):
     parser = argparse.ArgumentParser(description=None)
     parser.add_argument('-p', '--pristine', action='store_true', help='pristine build')
@@ -96,7 +131,19 @@ def main(argc, argv):
     update_git_hooks()
     print("Update Git hooks done")
 
+    claude_md_error = link_claude_md()
+
     print("Update done")
+
+    if claude_md_error:
+        message, commands = claude_md_error
+        print("\n" + "!" * 72)
+        print("ERROR: " + message + ". Run:")
+        for command in commands:
+            print("    " + command)
+        print("then run update again.")
+        print("!" * 72)
+        sys.exit(1)
 
 if __name__ == '__main__':
     main(len(sys.argv), sys.argv[1:])

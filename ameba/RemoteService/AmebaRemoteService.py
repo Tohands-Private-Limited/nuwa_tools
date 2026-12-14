@@ -19,6 +19,7 @@ import base64
 from typing import List, Dict, Optional
 from dataclasses import dataclass
 import queue
+from collections import deque
 import tkinter as tk
 from tkinter import ttk, scrolledtext, filedialog, messagebox, simpledialog
 from infi.systray import SysTrayIcon
@@ -46,6 +47,24 @@ class SerialConfig:
     stop_bits: int = 1
     parity: str = "none"
 
+ACK_BUF_EMPTY = 0xB0  # floader ACK: frame queued and frame buffer not full
+PREEMPT_REOPEN_RETRIES = 3  # extra open attempts after flash preempts monitor
+PREEMPT_REOPEN_DELAY = 0.2  # seconds between attempts
+
+class WriteQueue:
+    """Frames queued by queue_write for one port. Only one frame is on the wire at a time, as with write_data:
+    the next frame is written as soon as the floader ACK of the current one is read here, instead of after
+    the ACK went to the client and its next write_data came back. Stops on any other response (ACK_FULL,
+    error code, other data) and drops the queued frames and later queue_write until queue_reset.
+    The ACK byte is given per frame (queue_write "ack", feature write_queue_ack), e.g. 0x06 for the ROM
+    xmodem STX frames of the floader download, ACK_BUF_EMPTY by default."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.frames = deque()  # (data, ack) not written yet
+        self.inflight = False
+        self.inflight_ack = ACK_BUF_EMPTY  # ACK byte expected for the frame on the wire
+        self.stopped = False
+
 @dataclass
 class ClientInfo:
     addr: tuple
@@ -63,7 +82,19 @@ def resource_path(rel_path):
         base_dir = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base_dir, rel_path)
 
-CONFIG_FILE = "config.json"
+def get_user_data_dir():
+    """Return a user-writable data directory (%APPDATA%\\AmebaRemoteService).
+
+    Using os.getcwd() is unsafe when the process is launched at Windows login
+    (autostart via registry Run key), because the working directory defaults to
+    C:\\WINDOWS\\system32 which is write-protected for normal users.
+    """
+    appdata = os.environ.get('APPDATA') or os.path.expanduser('~')
+    user_dir = os.path.join(appdata, APP_NAME)
+    os.makedirs(user_dir, exist_ok=True)
+    return user_dir
+
+CONFIG_FILE = os.path.join(get_user_data_dir(), "config.json")
 
 def load_config():
     default_config = {
@@ -150,6 +181,7 @@ class AmebaSerialServer:
         self.connected_clients: Dict[socket.socket, ClientInfo] = {}
         self.open_serials: Dict[str, serial.Serial] = {}
         self.port_owners: Dict[str, dict] = {}  # port -> {"source": str, "client_socket": socket}
+        self.write_queues: Dict[str, WriteQueue] = {}
         self.serial_lock = threading.Lock()
         self.tcp_lock = threading.Lock()
         self.start_time = time.time()
@@ -347,7 +379,8 @@ class AmebaSerialServer:
         addr_str = f"{client_addr[0]}:{client_addr[1]}"
         try:
             while self.running:
-                data = client_socket.recv(1024)
+                # A write_data of a 1KB frame is ~1.4KB of JSON: get it in one recv
+                data = client_socket.recv(65536)
                 if not data:
                     self.logger.info(f"Client disconnected: {addr_str}")
                     break
@@ -482,9 +515,11 @@ class AmebaSerialServer:
                     self.send_to_client(client_socket, response)
                     return False
             if cmd_type == "query_version":
+                # features: optional commands of this server, e.g. queue_write/queue_reset
                 response = {
                     "type": "report_version",
-                    "version": version
+                    "version": version,
+                    "features": ["write_queue", "write_queue_ack"]
                 }
             elif cmd_type == "start_openocd":
                 self.logger.info(f"Received command: {cmd_type}")
@@ -498,7 +533,7 @@ class AmebaSerialServer:
                 if cfg.get('preCommands', None):
                     preCommands = cfg['preCommands']
                 openocdPath = resource_path(os.path.join("xpack-openocd-0.12.0-7-win32-x64", "xpack-openocd-0.12.0-7", "bin", "openocd.exe"))
-                configFile = os.path.join(os.getcwd(), f"{debugDevice}.cfg")
+                configFile = os.path.join(get_user_data_dir(), f"{debugDevice}.cfg")
                 with open(configFile, "w") as f:
                     f.write(configContent)
                 if preCommands:
@@ -550,7 +585,10 @@ class AmebaSerialServer:
                     client_socket=client_socket,
                     source=source
                 )
-                response = {"type": "command_response", "port": port, "success": success, "message": msg}
+                # vid: USB vendor ID of the port (None if not a USB device), lets the client tell
+                # a Realtek USB download port from a UART one
+                response = {"type": "command_response", "port": port, "success": success, "message": msg,
+                            "vid": self.get_port_vid(port)}
                 self.total_bytes = 0
                 if success:
                     with self.tcp_lock:
@@ -559,7 +597,8 @@ class AmebaSerialServer:
             elif cmd_type == "close_port":
                 self.logger.info(f"Received command: {command_str}")
                 port = command["port"]
-                success, msg = self.close_serial_port(port)
+                err = self.check_port_owner(port, client_socket)
+                success, msg = (False, err) if err else self.close_serial_port(port)
                 response = {"type": "command_response", "port": port, "success": success, "message": msg}
                 self.total_bytes = 0
                 if success:
@@ -570,7 +609,8 @@ class AmebaSerialServer:
                 self.logger.info(f"Received command: {command_str}")
                 port = command["port"]
                 baud = command["baud"]
-                success, msg = self.set_baudrate(port, baud)
+                err = self.check_port_owner(port, client_socket)
+                success, msg = (False, err) if err else self.set_baudrate(port, baud)
                 response = {"type": "command_response", "port": port, "success": success, "message": msg}
 
             elif cmd_type == "write_data":
@@ -580,11 +620,14 @@ class AmebaSerialServer:
                 try:
                     raw_data = base64.b64decode(base64_data, validate=True)
                     data_len = len(raw_data)
-                    data_hex = raw_data.hex(' ', 4)
-                    self.logger.debug(f"[Serial Write] Port: {port} | Length: {data_len} Bytes | Hex: {data_hex}")
-                    # self.logger.debug(f"[Serial Write] Port: {port} | Length: {data_len} Bytes")
+                    # Hex dump only when logged: it costs the same time as the write on every frame
+                    if self.logger.isEnabledFor(logging.DEBUG):
+                        self.logger.debug(f"[Serial Write] Port: {port} | Length: {data_len} Bytes | Hex: {raw_data.hex(' ', 4)}")
+                    # Not under tcp_lock: the serial write may block until the data is sent, which would
+                    # hold up listen_serial_data() forwarding the device response (e.g. the floader ACK)
+                    err = self.check_port_owner(port, client_socket)
+                    success, msg = (False, err) if err else self.write_serial_data(port, raw_data)
                     with self.tcp_lock:
-                        success, msg = self.write_serial_data(port, raw_data)
                         response = {
                             "type": "command_response",
                             "port": port,
@@ -607,26 +650,65 @@ class AmebaSerialServer:
                         "success": False, "message": f"Base64 decode failed: {e}"
                     }
 
+            elif cmd_type == "queue_write":
+                # No response: the client tells the result from the device response bytes, see WriteQueue
+                port = command["port"]
+                if self.check_port_owner(port, client_socket):
+                    return True
+                raw_data = base64.b64decode(command["data"], validate=True)
+                ack = int(command.get("ack", ACK_BUF_EMPTY)) & 0xFF
+                q = self.write_queues.setdefault(port, WriteQueue())
+                with q.lock:
+                    if q.stopped:
+                        self.logger.debug(f"[Queue Write] Port: {port} | stopped, frame dropped")
+                    elif q.inflight:
+                        q.frames.append((raw_data, ack))
+                    else:
+                        # In flight before the write: listen_serial_data() checks it without the lock
+                        q.inflight = True
+                        q.inflight_ack = ack
+                        success, msg = self.write_serial_data(port, raw_data)
+                        if not success:
+                            q.inflight = False
+                            q.stopped = True
+                return True
+
+            elif cmd_type == "queue_reset":
+                port = command["port"]
+                q = self.write_queues.get(port)
+                dropped = 0
+                if q:
+                    with q.lock:
+                        dropped = len(q.frames)
+                        q.frames.clear()
+                        q.inflight = False
+                        q.stopped = False
+                self.logger.debug(f"[Queue Write] Port: {port} | reset, {dropped} frames dropped")
+                response = {"type": "command_response", "port": port, "success": True, "message": f"{dropped} frames dropped"}
+
             elif cmd_type == "control_dtr_rts":
                 self.logger.info(f"Received command: {command_str}")
                 port = command["port"]
                 timing = command.get("timing", None)
                 action_name = command.get("action_name", "control_dtr_rts")
-                success, msg = self.control_dtr_rts(port, timing, action_name)
+                err = self.check_port_owner(port, client_socket)
+                success, msg = (False, err) if err else self.control_dtr_rts(port, timing, action_name)
                 response = {"type": "command_response", "port": port, "success": success, "message": msg}
 
             elif cmd_type == "enter_download_mode":
                 self.logger.info(f"Received command: {command_str}")
                 port = command["port"]
                 timing = command.get("timing", None)
-                success, msg = self.enter_download_mode(port, timing)
+                err = self.check_port_owner(port, client_socket)
+                success, msg = (False, err) if err else self.enter_download_mode(port, timing)
                 response = {"type": "command_response", "port": port, "success": success, "message": msg}
 
             elif cmd_type == "reset_device":
                 self.logger.info(f"Received command: {command_str}")
                 port = command["port"]
                 timing = command.get("timing", None)
-                success, msg = self.reset_device(port, timing)
+                err = self.check_port_owner(port, client_socket)
+                success, msg = (False, err) if err else self.reset_device(port, timing)
                 response = {"type": "command_response", "port": port, "success": success, "message": msg}
 
             else:
@@ -658,6 +740,15 @@ class AmebaSerialServer:
             self.logger.error("Error occurred while scanning COM ports", exc_info=True)
         return sorted(ports)
 
+    def get_port_vid(self, port: str):
+        try:
+            for info in serial.tools.list_ports.comports():
+                if info.device == port:
+                    return info.vid
+        except Exception:
+            self.logger.error(f"Error occurred while getting the VID of {port}", exc_info=True)
+        return None
+
     def open_serial_port(self, port: str, baud_rate: int, data_bits: int, stop_bits: int, parity: str, client_socket, source: str = "unknown") -> tuple[bool, str]:
         # Phase 1: check if preemption is needed (serial_lock only)
         need_preempt = False
@@ -669,10 +760,12 @@ class AmebaSerialServer:
                 if source == "flash" and owner_source == "monitor":
                     need_preempt = True
                     monitor_socket = owner.get("client_socket")
+                elif owner.get("client_socket") is not client_socket:
+                    self.logger.warning(f"Serial port {port} is occupied by another client (owner: {owner_source}, requester: {source})")
+                    return False, f"Serial port occupied by {owner_source}"
                 else:
                     self.logger.warning(f"Attempted to open an already opened serial port {port} (owner: {owner_source}, requester: {source})")
-                    return False if (source == "monitor" and owner_source == "flash") else True, \
-                        "Serial port occupied by flash" if (source == "monitor" and owner_source == "flash") else "Serial port already opened"
+                    return True, "Serial port already opened"
 
         # Phase 2: preempt monitor (outside serial_lock to avoid deadlock)
         if need_preempt:
@@ -687,45 +780,61 @@ class AmebaSerialServer:
                             pass
             self.close_serial_port(port)
 
-        # Phase 3: open the port (serial_lock again)
+        # Phase 3: open the port (serial_lock per attempt). After a preempt the driver may still hold the
+        # port for a moment, so retry a few times; the sleep is outside serial_lock
+        attempts = PREEMPT_REOPEN_RETRIES + 1 if need_preempt else 1
+        for attempt in range(attempts):
+            with self.serial_lock:
+                if port in self.open_serials:
+                    return True, "Serial port already opened"
+                try:
+                    parity_map = {"none": serial.PARITY_NONE, "even": serial.PARITY_EVEN, "odd": serial.PARITY_ODD}
+                    stop_bits_map = {1: serial.STOPBITS_ONE, 1.5: serial.STOPBITS_ONE_POINT_FIVE, 2: serial.STOPBITS_TWO}
+
+                    self.logger.info(f"Opening serial port {port} (Baud: {baud_rate}, Config: {data_bits}{parity[0].upper()}{stop_bits})...")
+
+                    ser = serial.Serial(
+                        port=port,
+                        baudrate=baud_rate,
+                        bytesize=data_bits,
+                        parity=parity_map.get(parity, serial.PARITY_NONE),
+                        stopbits=stop_bits_map.get(stop_bits, serial.STOPBITS_ONE)
+                    )
+
+                    if ser.is_open:
+                        self.open_serials[port] = ser
+                        self.port_owners[port] = {"source": source, "client_socket": client_socket}
+                        threading.Thread(target=self.listen_serial_data, args=(port, ser, client_socket), daemon=True).start()
+                        self.logger.info(f"Serial port {port} opened successfully (source: {source}).")
+                        return True, "Serial port opened successfully"
+                    else:
+                        self.logger.error(f"Serial port {port} failed to open (unknown error).")
+                        return False, "Failed to open serial port (unknown error)"
+                except Exception as e:
+                    self.logger.error(f"Failed to open serial port {port}: {e}", exc_info=False)
+                    if attempt == attempts - 1:
+                        return False, f"Open failed: {e}"
+            time.sleep(PREEMPT_REOPEN_DELAY)
+
+    def check_port_owner(self, port: str, client_socket) -> Optional[str]:
+        """Return an error message if the open port belongs to another client, else None"""
+        owner = self.port_owners.get(port)
+        if owner and owner.get("client_socket") is not client_socket:
+            return f"Serial port occupied by {owner.get('source', 'unknown')}"
+        return None
+
+    def close_serial_port(self, port: str, ser: Optional[serial.Serial] = None) -> tuple[bool, str]:
+        """If ser is given, only close the port when it is still the registered one (a stale listener must not close a reopened port)"""
         with self.serial_lock:
-            if port in self.open_serials:
-                return True, "Serial port already opened"
-            try:
-                parity_map = {"none": serial.PARITY_NONE, "even": serial.PARITY_EVEN, "odd": serial.PARITY_ODD}
-                stop_bits_map = {1: serial.STOPBITS_ONE, 1.5: serial.STOPBITS_ONE_POINT_FIVE, 2: serial.STOPBITS_TWO}
-
-                self.logger.info(f"Opening serial port {port} (Baud: {baud_rate}, Config: {data_bits}{parity[0].upper()}{stop_bits})...")
-
-                ser = serial.Serial(
-                    port=port,
-                    baudrate=baud_rate,
-                    bytesize=data_bits,
-                    parity=parity_map.get(parity, serial.PARITY_NONE),
-                    stopbits=stop_bits_map.get(stop_bits, serial.STOPBITS_ONE)
-                )
-
-                if ser.is_open:
-                    self.open_serials[port] = ser
-                    self.port_owners[port] = {"source": source, "client_socket": client_socket}
-                    threading.Thread(target=self.listen_serial_data, args=(port, ser, client_socket), daemon=True).start()
-                    self.logger.info(f"Serial port {port} opened successfully (source: {source}).")
-                    return True, "Serial port opened successfully"
-                else:
-                    self.logger.error(f"Serial port {port} failed to open (unknown error).")
-                    return False, "Failed to open serial port (unknown error)"
-            except Exception as e:
-                self.logger.error(f"Failed to open serial port {port}: {e}", exc_info=False)
-                return False, f"Open failed: {e}"
-
-    def close_serial_port(self, port: str) -> tuple[bool, str]:
-        with self.serial_lock:
+            if ser is not None and self.open_serials.get(port) is not ser:
+                return True, "Serial port already reopened"
             if port not in self.open_serials:
                 self.logger.warning(f"Attempted to close a serial port that is not open or already closed {port}")
                 return True, "Serial port closed or not opened"
             try:
                 ser = self.open_serials.pop(port)
                 self.port_owners.pop(port, None)
+                self.write_queues.pop(port, None)
                 if ser.is_open:
                     ser.close()
                 self.logger.info(f"Serial port {port} closed successfully.")
@@ -849,14 +958,34 @@ class AmebaSerialServer:
                 if not raw_data:
                     continue
                 raw_data += ser.read(ser.in_waiting)
+                queue_stopped = False
+                q = self.write_queues.get(port)
+                if q and q.inflight:
+                    # Response of the queued frame on the wire: write the next one before forwarding the response
+                    with q.lock:
+                        if q.inflight:
+                            success = (raw_data == bytes([q.inflight_ack]))
+                            if success and q.frames:
+                                data, q.inflight_ack = q.frames.popleft()
+                                success, msg = self.write_serial_data(port, data)
+                            else:
+                                q.inflight = False
+                            if not success:
+                                q.frames.clear()
+                                q.inflight = False
+                                q.stopped = queue_stopped = True
                 base64_data = base64.b64encode(raw_data).decode('utf-8')
-                self.logger.debug(f"[Serial Receive] Port: {port} | Raw Length: {len(raw_data)} | Hex: {raw_data.hex(' ')}")
+                if self.logger.isEnabledFor(logging.DEBUG):
+                    self.logger.debug(f"[Serial Receive] Port: {port} | Raw Length: {len(raw_data)} | Hex: {raw_data.hex(' ')}")
 
                 message = {
                     "type": "serial_data",
                     "port": port,
                     "data": base64_data
                 }
+                if queue_stopped:
+                    # These bytes stopped the write queue: the frames queued after were dropped
+                    message["queue_stopped"] = True
                 with self.tcp_lock:
                     self.send_to_client(client_socket, message)
 
@@ -864,7 +993,7 @@ class AmebaSerialServer:
             except Exception as e:
                 # If the serial port is pulled out, an exception will be thrown here
                 self.logger.error(f"Exception occurred while listening to serial port {port}, listening stopped.")
-                self.close_serial_port(port)
+                self.close_serial_port(port, ser)
                 break
 
     def send_to_client(self, client_socket: socket.socket, message: dict):
@@ -912,6 +1041,8 @@ class MainApp(tk.Tk):
         self.tray_icon = None
         self.save_log_file = None
         self.is_quitting = False
+        self.log_paused = False
+        self._file_menu = None
 
         self.withdraw()
         self.title(f"{APP_NAME} {APP_VERSION}")
@@ -945,10 +1076,13 @@ class MainApp(tk.Tk):
     def _init_menu(self):
         menubar = tk.Menu(self)
         self.config(menu=menubar)
-        file_menu = tk.Menu(menubar, tearoff=0)
-        menubar.add_cascade(label="File", menu=file_menu)
-        file_menu.add_command(label="Save Log As... (Ctrl+S)", command=self.save_logs)
-        file_menu.add_command(label="Clear Log (Ctrl+L)", command=self.clear_log)
+        self._file_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="File", menu=self._file_menu)
+        self._file_menu.add_command(label="Save Log As... (Ctrl+S)", command=self.save_logs)
+        self._file_menu.add_command(label="Clear Log (Ctrl+L)", command=self.clear_log)
+        self._file_menu.add_separator()
+        self._file_menu.add_command(label="Pause Log", command=self.toggle_log_recording)
+        # index 0: Save Log As, 1: Clear Log, 2: separator, 3: Pause/Resume Log
 
     def _create_statusbar(self):
         statusbar_frame = tk.Frame(self, bg="#e4e7ed", relief="sunken", bd=1)
@@ -967,8 +1101,8 @@ class MainApp(tk.Tk):
             pady=3
         )
         self.label_ip.pack(side="left", fill="x", expand=True)
-        ethernet_ip, wifi_ip = self._get_ips_windows()
-        self._update_ip_label(ethernet_ip, wifi_ip)
+        ethernet_ips, wifi_ips = self._get_ips_windows()
+        self._update_ip_label(ethernet_ips, wifi_ips)
 
         separator = tk.Frame(statusbar_frame, bg="#d3d3d3", width=1)
         separator.pack(side="left", fill="y", padx=5, pady=2)
@@ -995,13 +1129,24 @@ class MainApp(tk.Tk):
         except queue.Empty:
             pass
 
-        if batch_data:
+        if batch_data and not self.log_paused:
             combined_text = "\n".join(batch_data) + "\n"
             self.append_log(combined_text)
 
         if not self.is_quitting:
             interval = 10 if len(batch_data) >= max_batch else 100
             self.after(interval, self.check_log_queue)
+
+    def toggle_log_recording(self):
+        self.log_paused = not self.log_paused
+        label = "Resume Log" if self.log_paused else "Pause Log"
+        self._file_menu.entryconfig(3, label=label)
+        if self.log_paused and self.save_log_file:
+            try:
+                self.save_log_file.close()
+            except IOError:
+                pass
+            self.save_log_file = None
 
     def append_log(self, text):
         try:
@@ -1071,13 +1216,16 @@ class MainApp(tk.Tk):
                 self.tray_icon.stop()
         except: pass
 
-    def _update_ip_label(self, ethernet_ip, wifi_ip):
+    def _update_ip_label(self, ethernet_ips, wifi_ips):
         if self.winfo_exists():
-            self.label_ip.config(text=f"🌐 Ethernet IP: {ethernet_ip} | WLAN IP: {wifi_ip}")
+            ethernet = ", ".join(ethernet_ips) or "N/A"
+            wifi = ", ".join(wifi_ips) or "N/A"
+            self.label_ip.config(text=f"🌐 Ethernet IP: {ethernet} | WLAN IP: {wifi}")
 
     def _get_ips_windows(self):
-        ethernet_ip = "N/A"
-        wifi_ip = "N/A"
+        """Return (ethernet_ips, wifi_ips), each a list of IPv4 strings (empty if none)"""
+        ethernet_ips = []
+        wifi_ips = []
 
         try:
             result = subprocess.check_output(
@@ -1107,26 +1255,22 @@ class MainApp(tk.Tk):
                     re.IGNORECASE
                 ))
 
-                ipv4_match = re.search(
+                ips = re.findall(
                     r'(?:IPv4 地址|IPv4 Address)[^\d]*([\d.]+)',
                     adapter,
                     re.IGNORECASE
                 )
 
-                if ipv4_match:
-                    ip = ipv4_match.group(1)
-
-                    if is_ethernet and ethernet_ip == "N/A":
-                        ethernet_ip = ip
-                    elif is_wifi and wifi_ip == "N/A":
-                        wifi_ip = ip
+                target = ethernet_ips if is_ethernet else wifi_ips if is_wifi else None
+                if target is not None:
+                    target.extend(ip for ip in ips if ip not in target)
 
         except subprocess.TimeoutExpired:
             print("ipconfig timeout")
         except Exception as e:
             print(f"Windows IP fetch error: {e}")
 
-        return ethernet_ip, wifi_ip
+        return ethernet_ips, wifi_ips
 
     def get_local_ip_list(self):
         ip_list = []
@@ -1163,9 +1307,9 @@ class MainApp(tk.Tk):
         while not self.is_quitting:
             time.sleep(3)
             current_ips = self.get_local_ip_list()
-            ethernet_ip, wifi_ip = self._get_ips_windows()
+            ethernet_ips, wifi_ips = self._get_ips_windows()
             if current_ips != last_ips:
-                self.after(0, lambda: self._update_ip_label(ethernet_ip, wifi_ip))
+                self.after(0, lambda: self._update_ip_label(ethernet_ips, wifi_ips))
                 added, removed, msg = self.diff_ip_lists(last_ips, current_ips)
                 try:
                     if added or removed:
@@ -1257,16 +1401,16 @@ class LoginDialog(tk.Toplevel):
         self._create_statusbar()
 
     def _load_ip_addresses(self):
-        ethernet_ip, wifi_ip = self.parent._get_ips_windows()
-        self.ethernet_ip = ethernet_ip
-        self.wifi_ip = wifi_ip
-        if ethernet_ip and ethernet_ip != "N/A":
-            self.label_ethernet_ip.config(text=ethernet_ip, fg="#039B03")
+        ethernet_ips, wifi_ips = self.parent._get_ips_windows()
+        self.ethernet_ip = ", ".join(ethernet_ips)
+        self.wifi_ip = ", ".join(wifi_ips)
+        if ethernet_ips:
+            self.label_ethernet_ip.config(text="\n".join(ethernet_ips), fg="#039B03")
         else:
             self.label_ethernet_ip.config(text="Not Connected", fg="#f11010")
 
-        if wifi_ip and wifi_ip != "N/A":
-            self.label_wifi_ip.config(text=wifi_ip, fg="#039B03")
+        if wifi_ips:
+            self.label_wifi_ip.config(text="\n".join(wifi_ips), fg="#039B03")
         else:
             self.label_wifi_ip.config(text="Not Connected", fg="#f11010")
 
@@ -1359,6 +1503,7 @@ class TrayHandler:
             ("Set Password", None, self.set_password),
             ("Set Log Level", None, self.set_log_level),
             ("Toggle Auto Start", None, self.toggle_autostart),
+            ("Toggle Log Recording", None, self.toggle_log),
         )
 
         try:
@@ -1469,6 +1614,9 @@ class TrayHandler:
             self.server.logger.setLevel(log_levels[level])
             save_config(self.server.password, level)
             messagebox.showinfo("Success", f"Level set to {level}", parent=self.main_app)
+
+    def toggle_log(self, systray):
+        self.main_app.after(0, self.main_app.toggle_log_recording)
 
     def toggle_autostart(self, systray):
         self.main_app.after(0, self._toggle_autostart_dialog)
